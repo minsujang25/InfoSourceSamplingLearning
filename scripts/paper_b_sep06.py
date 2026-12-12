@@ -86,6 +86,8 @@ def load_plan(root):
 
 @contextmanager
 def writer(folder,name,fields):
+    fields=tuple(fields)
+    require(len(fields)==len(set(fields)),f"Duplicate column in {name}")
     with gzip.open(folder/f"{name}.csv.gz","wt",encoding="utf-8",newline="",compresslevel=4) as f:
         out=csv.DictWriter(f,list(fields))
         out.writeheader()
@@ -217,8 +219,17 @@ def ecdf_reports(folder,beliefs,effects,boot):
     return len(grid)
 
 
-def feedback_reports(folder,calendar,audits,seeds,effects,boot):
+def g_effects(effects):
     effects=[e for e in effects if e.suite=="G"]
+    keys={(e.section,e.name,e.suite,e.policy,e.axis,e.axis_value) for e in effects}
+    require(len(keys)==len(effects), "Duplicate G feedback contrast")
+    return effects
+
+
+def feedback_reports(folder,calendar,audits,seeds,effects,boot):
+    effects=g_effects(effects)
+    require(len(CALENDAR_METRICS)==len(set(CALENDAR_METRICS)), "Duplicate G calendar metric")
+    require(len(CHECKPOINTS)==len(set(CHECKPOINTS)), "Duplicate G calendar checkpoint")
     horizon=HORIZON
     last_ordinal=max(a.shape[1] for by_seed in audits.values() for a in by_seed.values())-1
     audit_data={}

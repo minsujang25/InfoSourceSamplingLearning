@@ -24,13 +24,17 @@ AUDIT_METRICS = (
 BASE_CALENDAR = (
     "citizen_periods","mu_pre","mu_post","sd_pre","sd_post","q_D","Q_D",
     "d","r","gamma_D","jammer_expected_probability","jammer_sampling_probability",
-    "jammer_realized_request_share","jammer_delivery_share","jammer_delivered_any",
+    "jammer_realized_request_share","jammer_delivery_share",
     "jammer_latent_rank_one_pre","jammer_latent_rank_one_post",
     "jammer_behavior_rank_one_pre","jammer_behavior_rank_one_post",
     "jammer_score_pre","jammer_score_post","jammer_relative_score_pre","jammer_relative_score_post",
 )
 OPPORTUNITY = ("available","signed_gap","absolute_gap","delivered_any","assigned_precision")
+# Exactly one Jammer opportunity per citizen-period. Its delivered_any flag
+# comes from the class loop below, just like the other source classes.
 CALENDAR_METRICS = BASE_CALENDAR + tuple(f"{s}_{m}" for s in CLASSES for m in OPPORTUNITY)
+if len(set(CALENDAR_METRICS)) != len(CALENDAR_METRICS):
+    raise ValueError("Duplicate G calendar metric")
 CALENDAR_COUNTS = ("citizen_periods",*(f"{s}_available" for s in CLASSES))
 
 
@@ -105,7 +109,6 @@ def calendar_arrays(citizen,source,terminal,initial,horizon):
         "jammer_sampling_probability":d.sampling_probability.to_numpy(),
         "jammer_realized_request_share":d.requested.to_numpy()/20.,
         "jammer_delivery_share":d.delivered.to_numpy()/20.,
-        "jammer_delivered_any":(d.delivered.to_numpy()>0),
         "jammer_score_pre":d.score_pre.to_numpy(),"jammer_score_post":d.score_post.to_numpy(),
         "jammer_relative_score_pre":relative[0],"jammer_relative_score_post":relative[1],
     }

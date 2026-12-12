@@ -1,15 +1,21 @@
 """Synthetic checks of inference, panel alignment, and output formatting."""
 
+import csv
 from dataclasses import asdict
+import gzip
+import hashlib
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+from zipfile import ZipFile
 
 import numpy as np
 import pandas as pd
 
 import paper_b_sep06 as cli
+import repair_paper_b_sep06_calendar as fix
 from sep06.feedback import (AUDIT_METRICS, CALENDAR_METRICS, audit_arrays, calendar_arrays)
 from sep06.statistics import (ACCOUNT, BOOTSTRAP_SEED, DRAWS, GROUPS, TERMINAL_METRICS,
                               Bootstrap, cell_id, ecdf_grid, effect_catalog, exact_ecdf,
@@ -128,6 +134,10 @@ class FeedbackTests(unittest.TestCase):
     def test_calendar_targets_and_event_risk_separate(self):
         cal,au=synthetic_feedback()
         cm={m:i for i,m in enumerate(CALENDAR_METRICS)}
+        self.assertEqual(len(cm),42)
+        self.assertEqual(CALENDAR_METRICS.count("jammer_delivered_any"),1)
+        np.testing.assert_equal(cal[0,0,1,cm["jammer_delivered_any"]],[2.,2.])
+        np.testing.assert_equal(cal[0,0,0,cm["jammer_delivered_any"]],[0.,0.])
         am={m:i for i,m in enumerate(AUDIT_METRICS)}
         np.testing.assert_equal(cal[0,1,1,cm["citizen_periods"]],[2.,1.])
         np.testing.assert_equal(cal[0,2,1,cm["citizen_periods"]],[0.,1.])
@@ -162,12 +172,138 @@ class FeedbackTests(unittest.TestCase):
             b=cli.terminal_reports(out,term,cells,seeds,effects,boot)
             cli.ecdf_reports(out,b,effects,boot)
             self.assertEqual(cli.feedback_reports(out,calendar,audits,seeds,effects,boot),1)
+            calendar_df=pd.read_csv(out/fix.CALENDAR)
+            self.assertEqual(len(calendar_df),22*3*3*4*42)
+            ids=[*cli.EFFECT[:-1],"group","target","h_after","metric"]
+            self.assertFalse(calendar_df.duplicated(ids).any())
+            with gzip.open(out/fix.SEED,"rt") as f:
+                self.assertEqual(next(csv.reader(f)),[*fix.KEY,*CALENDAR_METRICS])
             write_figures(out,cells)
             df=pd.read_csv(out/"g_audit.csv.gz")
             q=df[(df.estimand=="level")&(df.group=="ordinary")&(df.audit_ordinal==0)]
             self.assertTrue((q[q.metric=="eligible_events"].estimate==0).all())
             self.assertTrue(q[q.metric=="first_substantive_uptake_any"].estimate.isna().all())
             self.assertEqual(len(list(out.glob("*.png"))),8)
+
+
+class CalendarRepairTests(unittest.TestCase):
+    def test_refuse_duplicate_columns_and_conflicting_or_extra_data(self):
+        with TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(ValueError, "Duplicate column"):
+                with cli.writer(Path(tmp), "bad", ["a", "a"]):
+                    self.fail("Writer opened with duplicate columns")
+            self.assertFalse(list(Path(tmp).iterdir()))
+        header = [*fix.KEY, *fix.LEGACY]
+        row = ["cell1", "1", cli.G_GROUPS[0], cli.TARGETS[0], "0"] + [""] * 43
+        row[len(fix.KEY) + fix.SECOND] = "0"
+        with self.assertRaisesRegex(ValueError, "Conflicting"):
+            list(fix.checkpoint_rows(iter([header, row]), ["cell1"], [1]))
+        with self.assertRaisesRegex(ValueError, "Extra calendar"):
+            list(fix.calendar_rows(iter([list(fix.CSV_HEADER), []]), []))
+        effect = cli.g_effects(effect_catalog({c.id: asdict(c) for c in approved_cells()}))[0]
+        with self.assertRaisesRegex(ValueError, "Duplicate G"):
+            cli.g_effects([effect, effect])
+        key = next(fix.calendar_blocks([effect]))
+        block = [key + [m] + [""] * len(cli.ESTIMATE) for m in fix.LEGACY]
+        with self.assertRaisesRegex(ValueError, "Truncated"):
+            list(fix.calendar_rows(iter([list(fix.CSV_HEADER), *block[:-1]]), [effect]))
+        block[fix.SECOND][-1] = "False"
+        with self.assertRaisesRegex(ValueError, "Conflicting"):
+            list(fix.calendar_rows(iter([list(fix.CSV_HEADER), *block]), [effect]))
+        block[fix.SECOND][-1] = ""
+        block[0][len(key)] = block[1][len(key)]
+        with self.assertRaisesRegex(ValueError, "Unexpected calendar key"):
+            list(fix.calendar_rows(iter([list(fix.CSV_HEADER), *block]), [effect]))
+
+    @staticmethod
+    def make_legacy(src, supp):
+        """Recreate the old duplicate layout from a fresh synthetic export."""
+        cells = {c.id: asdict(c) for c in approved_cells()}
+        seeds = list(range(1, 101))
+        with cli.writer(src, "cells", ("cell", *cli.CELL)) as w:
+            for cid, c in cells.items():
+                cli.row(w, dict(cell=cid, **c))
+        cal, au = synthetic_feedback()
+        def panel(arr):
+            return {cid: dict.fromkeys(seeds, arr) for cid, c in cells.items() if c["suite"] == "G"}
+        cli.feedback_reports(src, panel(cal), panel(au), seeds, effect_catalog(cells),
+                             Bootstrap(len(seeds), draws=10))
+        original = {}
+        for name in (fix.SEED, fix.CALENDAR):
+            with gzip.open(src / name) as f:
+                original[name] = fix.stream_hash(f)
+            with gzip.open(src / name, "rt", newline="") as f:
+                rows = list(csv.reader(f))
+            with gzip.open(src / name, "wt", newline="") as f:
+                w = csv.writer(f)
+                if name == fix.SEED:
+                    for row in rows:
+                        row.insert(19, row[35])
+                        w.writerow(row)
+                else:
+                    w.writerow(rows[0])
+                    for i in range(1, len(rows), 42):
+                        block = rows[i:i+42]
+                        block.insert(14, block[30])
+                        w.writerows(block)
+        with ZipFile(supp / fix.AGG, "w") as z:
+            for name in fix.TABLES:
+                path = src / (name + ".gz")
+                if not path.exists():
+                    path.write_bytes(gzip.compress(name.encode()))
+                z.writestr(name, gzip.decompress(path.read_bytes()))
+        with ZipFile(supp / fix.REVIEW, "w") as z:
+            sums = []
+            for name in fix.REVIEW_FILES:
+                if name.endswith(".gz") and not (src / name).exists():
+                    (src / name).write_bytes(gzip.compress(name.encode()))
+                data = (src / name).read_bytes() if name.endswith(".gz") else name.encode()
+                z.writestr(name, data)
+                sums.append(f"{hashlib.sha256(data).hexdigest()}  {name}\n")
+            sums.append(f"{fix.digest(supp / fix.AGG)}  ../{fix.AGG}\n")
+            z.writestr("SHA256SUMS", "".join(sums))
+        for i in range(19 - len(list(src.iterdir()))):
+            (src / f"unchanged{i}").write_bytes(b"unchanged")
+        meta = dict(schema=1, status="PASS", run_count=5800, bootstrap=dict(draws=10000),
+                    seed_ids=seeds, files={p.name: fix.record(p) for p in src.iterdir()})
+        (src / fix.MARKER).write_text(json.dumps(meta))
+        return original
+
+    def test_round_trip_and_atomic_failure(self):
+        with TemporaryDirectory() as td, patch.object(cli, "HORIZON", 3), \
+             patch.object(fix, "HORIZON", 3), patch.object(cli, "CHECKPOINTS", (0, 1, 3)), \
+             patch.object(fix, "CHECKPOINTS", (0, 1, 3)):
+            src, out, supp = (Path(td) / k for k in ("old", "new", "archives"))
+            src.mkdir()
+            supp.mkdir()
+            original = self.make_legacy(src, supp)
+            old = {p: fix.digest(p) for folder in (src, supp) for p in folder.iterdir()}
+            fix.repair(src, out, supp)
+            for p, checksum in old.items():
+                self.assertEqual(fix.digest(p), checksum)
+            for name, checksum in original.items():
+                with gzip.open(out / name) as f:
+                    self.assertEqual(fix.stream_hash(f), checksum)
+            receipt = fix.read(out / fix.MARKER)
+            self.assertEqual(receipt["calendar_repair"]["removed_rows"], (15*4 + 7*3)*9)
+            self.assertEqual(receipt["calendar_repair"]["checkpoint_rows"], 27000)
+            for name, info in receipt["files"].items():
+                self.assertEqual(fix.record(out / name), info)
+            self.assertEqual(fix.review_payload(out / "submission"), fix.review_payload(supp))
+            with self.assertRaisesRegex(ValueError, "already exists"):
+                fix.repair(src, out)
+            with ZipFile(supp / fix.REVIEW, "w") as z:
+                z.writestr("unexpected", "file")
+            failed = out.with_name("failed")
+            with self.assertRaisesRegex(ValueError, "Unexpected review"):
+                fix.repair(src, failed, supp)
+            self.assertFalse(failed.exists())
+            self.assertFalse(list(Path(td).glob(".calendar-*")))
+            with (src / fix.CALENDAR).open("ab") as f:
+                f.write(b"corrupt")
+            with self.assertRaisesRegex(ValueError, "Input mismatch"):
+                fix.repair(src, failed)
+            self.assertFalse(failed.exists())
 
 
 if __name__ == "__main__":
